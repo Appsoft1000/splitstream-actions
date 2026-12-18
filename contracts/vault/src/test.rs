@@ -242,19 +242,46 @@ fn initialize_sets_configuration_and_rejects_a_second_call() {
 fn post_cycle_root_records_the_cycle_and_latest_id() {
     let t = setup();
     let client = t.client();
-    let root = hex32(&t.env, GOLDEN3_ROOT);
+    let root = hex32(
+        &t.env,
+        "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+    );
 
     t.env.ledger().set_timestamp(1_000);
     client.post_cycle_root(&7, &root, &3_684_210_524);
 
     let info = client.get_cycle_info(&7).expect("cycle posted");
-    assert_eq!(info.root, root);
+    assert_eq!(info.root.to_array(), root.to_array());
     assert_eq!(info.total_amount, 3_684_210_524);
     assert_eq!(info.posted_at, 1_000);
     assert!(!info.claims_started);
     assert!(!info.replaced);
     assert_eq!(client.get_latest_cycle(), Some(7));
     assert_eq!(client.get_cycle_info(&8), None);
+}
+
+#[test]
+fn initialize_cannot_rotate_the_oracle_or_other_configuration() {
+    let t = setup();
+    let replacement_admin = Address::generate(&t.env);
+    let replacement_oracle = Address::generate(&t.env);
+    let replacement_token = Address::generate(&t.env);
+
+    assert_eq!(
+        t.client()
+            .try_initialize(&replacement_admin, &replacement_oracle, &replacement_token),
+        Err(Ok(SplitStreamError::AlreadyInitialized))
+    );
+    let configuration = t.env.as_contract(&t.contract_id, || {
+        (
+            crate::storage::get_admin(&t.env),
+            crate::storage::get_oracle(&t.env),
+            crate::storage::get_token(&t.env),
+        )
+    });
+    assert_eq!(configuration.0, Ok(t.admin.clone()));
+    assert_eq!(configuration.1, Ok(t.oracle.clone()));
+    assert_eq!(configuration.2, Ok(t.token.clone()));
 }
 
 #[test]
@@ -308,11 +335,58 @@ fn challenge_window_replaces_a_root_once_before_claims() {
         info.posted_at, 1_000,
         "posted_at must not restart the window"
     );
+    assert!(
+        !info.claims_started,
+        "a root replacement before claims must preserve the unclaimed state"
+    );
     assert!(info.replaced);
 
     assert_eq!(
         client.try_challenge_and_replace_root(&1, &original, &100),
         Err(Ok(SplitStreamError::RootAlreadyReplaced))
+    );
+}
+
+#[test]
+fn replacement_rejects_old_root_proofs_and_accepts_new_root_proofs() {
+    let t = setup();
+    let client = t.client();
+    let old_contributor = Address::generate(&t.env);
+    let new_contributor = Address::generate(&t.env);
+    let old_amount = 40i128;
+    let new_amount = 60i128;
+    let old_root = leaf_hash(&t.env, &old_contributor, old_amount);
+    let new_root = leaf_hash(&t.env, &new_contributor, new_amount);
+    let proof = Vec::new(&t.env);
+
+    t.env.ledger().set_timestamp(1_000);
+    client.post_cycle_root(&1, &old_root, &old_amount);
+    client.challenge_and_replace_root(&1, &new_root, &new_amount);
+
+    let replaced = client.get_cycle_info(&1).expect("cycle posted");
+    assert_eq!(replaced.root, new_root);
+    assert!(!replaced.claims_started);
+    assert!(replaced.replaced);
+
+    t.env.ledger().set_timestamp(1_000 + CHALLENGE_WINDOW_SECS);
+    assert_eq!(
+        client.try_credit_claim(&old_contributor, &1, &old_amount, &proof),
+        Err(Ok(SplitStreamError::InvalidProof))
+    );
+    assert!(
+        !client
+            .get_cycle_info(&1)
+            .expect("cycle remains posted")
+            .claims_started
+    );
+
+    client.credit_claim(&new_contributor, &1, &new_amount, &proof);
+    assert_eq!(client.get_balance(&new_contributor), new_amount);
+    assert!(
+        client
+            .get_cycle_info(&1)
+            .expect("cycle remains posted")
+            .claims_started
     );
 }
 
